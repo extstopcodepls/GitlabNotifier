@@ -1,34 +1,122 @@
-using GitlabNotifier.Runner.Services;
+using System.Threading.Channels;
+using GitlabNotifier.Data;
+using GitlabNotifier.Runner.Api;
 using GitlabNotifier.Runner.Configuration;
 using GitlabNotifier.Runner.Notifications;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
+using Refit;
 
 namespace GitlabNotifier.Runner.Services;
 
 public sealed class GitlabPullerWorker(
     IServiceScopeFactory serviceScopeFactory,
-    IOptions<RunnerOptions> options,
-    IGitlabMergeRequestNotificationService notificationService,
+    IHttpClientFactory httpClientFactory,
+    GitlabMergeRequestNotificationService notificationService,
     ILogger<GitlabPullerWorker> logger)
-    : BackgroundService
+    : IHostedService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    private readonly object _sessionLock = new();
+    private CancellationTokenSource? _sessionCancellation;
+    private Task _session = Task.CompletedTask;
+    private bool _shuttingDown;
+
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public void Pause()
     {
-        var pollInterval = TimeSpan.FromSeconds(Math.Max(1, options.Value.PollIntervalSeconds));
-
-        logger.LogInformation("GitLab notifier runner started. Poll interval: {PollInterval}.", pollInterval);
-
-        while (!stoppingToken.IsCancellationRequested)
+        lock (_sessionLock)
         {
-            await PullAndUpdateCacheAsync(stoppingToken);
-            await Task.Delay(pollInterval, stoppingToken);
+            CancelSession();
         }
     }
 
-    private async Task PullAndUpdateCacheAsync(CancellationToken cancellationToken)
+    public void Resume(NotifierSettings settings)
+    {
+        lock (_sessionLock)
+        {
+            if (_shuttingDown || _sessionCancellation is not null)
+            {
+                return;
+            }
+
+            var previousSession = _session;
+            var cancellation = new CancellationTokenSource();
+            _sessionCancellation = cancellation;
+            _session = Task.Run(async () =>
+            {
+                await previousSession;
+                await RunSessionAsync(settings, cancellation.Token);
+            });
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        lock (_sessionLock)
+        {
+            _shuttingDown = true;
+            CancelSession();
+            return _session.WaitAsync(cancellationToken);
+        }
+    }
+
+    private void CancelSession()
+    {
+        if (_sessionCancellation is not { } cancellation)
+        {
+            return;
+        }
+
+        var cancelling = cancellation.CancelAsync();
+        _session = FinishSessionAsync(_session, cancellation, cancelling);
+        _sessionCancellation = null;
+    }
+
+    private static async Task FinishSessionAsync(Task session, CancellationTokenSource cancellation, Task cancelling)
+    {
+        using (cancellation)
+        {
+            await Task.WhenAll(session, cancelling);
+        }
+    }
+
+    private async Task RunSessionAsync(NotifierSettings settings, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var changes = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.DropWrite
+        });
+
+        try
+        {
+            await Task.WhenAll(
+                notificationService.RunAsync(settings, changes.Reader, cancellationToken),
+                PollAsync(settings.PollIntervalSeconds, changes.Writer, cancellationToken));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task PollAsync(int intervalSeconds, ChannelWriter<bool> changes, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            await PullAndUpdateCacheAsync(changes, cancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), cancellationToken);
+        }
+    }
+
+    private async Task PullAndUpdateCacheAsync(ChannelWriter<bool> changes, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.UtcNow;
 
@@ -37,7 +125,13 @@ public sealed class GitlabPullerWorker(
             logger.LogInformation("Starting GitLab runner poll iteration at {StartedAt}.", startedAt);
 
             using var scope = serviceScopeFactory.CreateScope();
-            var gitlabDataPuller = scope.ServiceProvider.GetRequiredService<GitlabDataPuller>();
+            var apiKey = await scope.ServiceProvider.GetRequiredService<SettingsStore>().ReadApiKeyAsync(cancellationToken);
+            using var httpClient = httpClientFactory.CreateClient("GitLab");
+            httpClient.DefaultRequestHeaders.Add("PRIVATE-TOKEN", apiKey);
+            var gitlabDataPuller = new GitlabDataPuller(
+                RestService.For<IGitlabApiClient>(httpClient),
+                scope.ServiceProvider.GetRequiredService<GitlabNotifierDbContext>(),
+                scope.ServiceProvider.GetRequiredService<ILogger<GitlabDataPuller>>());
             var cacheUpdater = scope.ServiceProvider.GetRequiredService<GitlabMergeRequestCacheUpdater>();
 
             logger.LogInformation("Pulling merge request data from GitLab.");
@@ -65,8 +159,7 @@ public sealed class GitlabPullerWorker(
                     updateResult.ReRequestedReviewMergeRequests.Count,
                     updateResult.TitleChanges.Count);
 
-                logger.LogInformation("Sending desktop notification for GitLab MR cache changes.");
-                await notificationService.NotifyAsync(updateResult, cancellationToken);
+                changes.TryWrite(true);
             }
             else
             {

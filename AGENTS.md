@@ -22,16 +22,11 @@ These instructions apply to the entire repository rooted at `D:\Projects\GitlabN
 - Publish app: `.\publish.ps1 -OutputDir <path>`
 
 ## Configuration
-- Runtime configuration lives in `src/GitlabNotifier.Runner/appsettings.json`.
-- The runner expects:
-  - `ConnectionStrings:GitlabNotifier`
-  - `Runner:PollIntervalSeconds`
-  - `Runner:NotificationReminderIntervalSeconds`
-  - `Gitlab:Url`
-  - `Gitlab:ApiKey`
+- Configure `ConnectionStrings:GitlabNotifier` and `Gitlab:Url` in `src/GitlabNotifier.Runner/appsettings.json`.
+- Configure polling, notification timing, and the API key in the settings window. These settings are stored in SQLite.
 
 ## Security
-- Treat `Gitlab:ApiKey` as a secret. Do not commit real credentials.
+- Treat the GitLab API key as a secret. The runner encrypts it for the current Windows user. Do not commit real credentials.
 - If configuration changes are needed, prefer sanitized examples or local-only values.
 - Flag any checked-in secrets immediately before making unrelated changes.
 

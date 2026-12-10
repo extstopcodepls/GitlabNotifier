@@ -113,14 +113,14 @@ public sealed partial class NotificationWindow : Window
     private void DismissAndAcknowledgeNotification(object? sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        Close();
         _onDismissed?.Invoke();
+        Close();
     }
 
     private void ActivateMergeRequest(MergeRequestChangeInfo mergeRequest, RoutedEventArgs e)
     {
         e.Handled = true;
-        Close();
         _onActivated?.Invoke(mergeRequest);
+        Close();
     }
 }

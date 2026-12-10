@@ -2,19 +2,19 @@ using System.Net.Http.Headers;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using GitlabNotifier.Data;
-using GitlabNotifier.Runner.Api;
 using GitlabNotifier.Runner.Configuration;
-using GitlabNotifier.Runner.Services;
 using GitlabNotifier.Runner.Notifications;
+using GitlabNotifier.Runner.Services;
+using GitlabNotifier.Runner.Settings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Refit;
 
 internal static class Program
 {
@@ -23,10 +23,13 @@ internal static class Program
 
     static void AppMain(string[] args)
     {
-        var builder = Host.CreateApplicationBuilder(args);
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            Args = args,
+            ContentRootPath = File.Exists("appsettings.json") ? null : AppContext.BaseDirectory
+        });
 
         builder.Services.Configure<GitlabOptions>(builder.Configuration.GetRequiredSection("Gitlab"));
-        builder.Services.Configure<RunnerOptions>(builder.Configuration.GetRequiredSection("Runner"));
 
         builder.Logging.ClearProviders();
         builder.Logging.AddConfiguration(builder.Configuration.GetRequiredSection("Logging"));
@@ -40,38 +43,26 @@ internal static class Program
             options.UseSqlite(builder.Configuration.GetConnectionString("GitlabNotifier")
                 ?? "Data Source=gitlab-notifier.db"));
 
-        builder.Services
-            .AddRefitGeneratedClient<IGitlabApiClient>()
-            .ConfigureHttpClient((serviceProvider, httpClient) =>
+        builder.Services.AddHttpClient("GitLab", (serviceProvider, httpClient) =>
+        {
+            var gitlabOptions = serviceProvider.GetRequiredService<IOptions<GitlabOptions>>().Value;
+
+            if (string.IsNullOrWhiteSpace(gitlabOptions.Url))
             {
-                var gitlabOptions = serviceProvider.GetRequiredService<IOptions<GitlabOptions>>().Value;
+                throw new InvalidOperationException("GitLab URL must be configured.");
+            }
 
-                if (string.IsNullOrWhiteSpace(gitlabOptions.Url))
-                {
-                    throw new InvalidOperationException("GitLab URL must be configured.");
-                }
+            httpClient.BaseAddress = EnsureTrailingSlash(new Uri(gitlabOptions.Url, UriKind.Absolute));
+            httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        });
 
-                if (string.IsNullOrWhiteSpace(gitlabOptions.ApiKey))
-                {
-                    throw new InvalidOperationException("GitLab API key must be configured.");
-                }
-
-                httpClient.BaseAddress = EnsureTrailingSlash(new Uri(gitlabOptions.Url, UriKind.Absolute));
-                httpClient.DefaultRequestHeaders.Remove("PRIVATE-TOKEN");
-                httpClient.DefaultRequestHeaders.Add("PRIVATE-TOKEN", gitlabOptions.ApiKey);
-                httpClient.DefaultRequestHeaders.Accept.Clear();
-                httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            });
-
-        builder.Services.AddTransient<GitlabDataPuller>();
+        builder.Services.AddScoped<SettingsStore>();
         builder.Services.AddTransient<GitlabNotifierDatabaseInitializer>();
         builder.Services.AddTransient<GitlabMergeRequestCacheUpdater>();
         builder.Services.AddSingleton<GitlabMergeRequestNotificationService>();
-        builder.Services.AddSingleton<IGitlabMergeRequestNotificationService>(
-            serviceProvider => serviceProvider.GetRequiredService<GitlabMergeRequestNotificationService>());
+        builder.Services.AddSingleton<GitlabPullerWorker>();
         builder.Services.AddHostedService(
-            serviceProvider => serviceProvider.GetRequiredService<GitlabMergeRequestNotificationService>());
-        builder.Services.AddHostedService<GitlabPullerWorker>();
+            serviceProvider => serviceProvider.GetRequiredService<GitlabPullerWorker>());
 
         using var host = builder.Build();
 
@@ -95,20 +86,85 @@ internal static class Program
         {
             // Keep host startup off the UI synchronization context while preserving
             // the main thread for Avalonia's event loop.
-            Task.Run(async () =>
+            var settings = Task.Run(async () =>
             {
                 using var scope = host.Services.CreateScope();
                 var databaseInitializer = scope.ServiceProvider.GetRequiredService<GitlabNotifierDatabaseInitializer>();
                 await databaseInitializer.EnsureInitializedAsync();
+                var savedSettings = await scope.ServiceProvider.GetRequiredService<SettingsStore>().LoadAsync();
                 await host.StartAsync();
+                return savedSettings;
             }).GetAwaiter().GetResult();
 
-            desktopLifetime.Start(args);
+            RunDesktop(desktopLifetime, host.Services, settings, args);
         }
         finally
         {
             Task.Run(() => host.StopAsync()).GetAwaiter().GetResult();
         }
+    }
+
+    private static void RunDesktop(
+        ClassicDesktopStyleApplicationLifetime desktop, IServiceProvider services, NotifierSettings settings, string[] args)
+    {
+        var worker = services.GetRequiredService<GitlabPullerWorker>();
+        var notifications = services.GetRequiredService<GitlabMergeRequestNotificationService>();
+        var scopeFactory = services.GetRequiredService<IServiceScopeFactory>();
+        var logger = services.GetRequiredService<ILogger<SettingsWindow>>();
+        SettingsWindow? window = null;
+        var monitoringRequested = false;
+        var exiting = false;
+
+        void OpenSettings()
+        {
+            if (window is not null)
+            {
+                window.WindowState = WindowState.Normal;
+                window.Activate();
+                return;
+            }
+
+            worker.Pause();
+            notifications.CloseActiveWindow();
+
+            var openedWindow = new SettingsWindow(settings, monitoringRequested, scopeFactory, logger);
+            window = openedWindow;
+            openedWindow.Closing += (_, e) =>
+            {
+                exiting |= e.CloseReason is WindowCloseReason.ApplicationShutdown or WindowCloseReason.OSShutdown;
+            };
+            openedWindow.Closed += (_, _) =>
+            {
+                window = null;
+                settings = openedWindow.SavedSettings;
+                monitoringRequested = openedWindow.MonitoringRequested;
+                if (monitoringRequested && !exiting)
+                {
+                    worker.Resume(settings);
+                }
+            };
+            openedWindow.Show();
+        }
+
+        var openMenuItem = new NativeMenuItem("Ustawienia");
+        openMenuItem.Click += (_, _) => OpenSettings();
+        var exitMenuItem = new NativeMenuItem("Zakończ");
+        exitMenuItem.Click += (_, _) =>
+        {
+            exiting = true;
+            desktop.Shutdown();
+        };
+        using var iconStream = AssetLoader.Open(new Uri("avares://GitlabNotifier.Runner/Assets/gitlab-logo.ico"));
+        using var trayIcon = new TrayIcon
+        {
+            Icon = new WindowIcon(iconStream),
+            ToolTipText = "GitLab Notifier",
+            Menu = new NativeMenu { Items = { openMenuItem, exitMenuItem } }
+        };
+        trayIcon.Clicked += (_, _) => OpenSettings();
+        TrayIcon.SetIcons(Application.Current!, new TrayIcons { trayIcon });
+        desktop.Startup += (_, _) => OpenSettings();
+        desktop.Start(args);
     }
 
     static Uri EnsureTrailingSlash(Uri uri)

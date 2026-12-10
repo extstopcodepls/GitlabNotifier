@@ -1,0 +1,39 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="GitlabNotifier.Runner.Settings.SettingsWindow"
+        Title="Ustawienia GitLab Notifier" Icon="/Assets/gitlab-logo.ico"
+        Width="520" MinWidth="420" SizeToContent="Height"
+        WindowStartupLocation="CenterScreen">
+    <StackPanel Margin="24" Spacing="16">
+        <Grid ColumnDefinitions="*,120" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto">
+            <Label Grid.Row="0" Target="{Binding #NotificationDuration}"
+                   VerticalAlignment="Center" Content="Czas wyświetlania (sekundy)" />
+            <TextBox Grid.Row="0" Grid.Column="1" x:Name="NotificationDuration" Margin="0,3" />
+
+            <Label Grid.Row="1" Target="{Binding #DisplayLimit}" VerticalAlignment="Center"
+                   Content="Łączna liczba wyświetleń zdarzenia" />
+            <TextBox Grid.Row="1" Grid.Column="1" x:Name="DisplayLimit" Margin="0,3"
+                     IsEnabled="{Binding !#UnlimitedDisplays.IsChecked}" />
+            <CheckBox Grid.Row="2" Grid.ColumnSpan="2" x:Name="UnlimitedDisplays" Content="Bez limitu" />
+
+            <Label Grid.Row="3" Target="{Binding #ReminderInterval}" VerticalAlignment="Center"
+                   Content="Odstęp między przypomnieniami (sekundy)" />
+            <TextBox Grid.Row="3" Grid.Column="1" x:Name="ReminderInterval" Margin="0,3" />
+            <Label Grid.Row="4" Target="{Binding #PollInterval}" VerticalAlignment="Center"
+                   Content="Odpytywanie GitLaba (sekundy)" />
+            <TextBox Grid.Row="4" Grid.Column="1" x:Name="PollInterval" Margin="0,3" />
+
+            <Label Grid.Row="5" Target="{Binding #ApiKey}" VerticalAlignment="Center" Content="Klucz API GitLaba" />
+            <TextBox Grid.Row="5" Grid.Column="1" x:Name="ApiKey" Margin="0,3" PasswordChar="*" />
+        </Grid>
+
+        <TextBlock x:Name="MonitoringStatus" TextWrapping="Wrap" />
+        <TextBlock x:Name="SaveStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        <Grid ColumnDefinitions="*,Auto,Auto">
+            <Button x:Name="ToggleMonitoring" Click="ToggleMonitoringClicked" MinWidth="80"
+                    HorizontalContentAlignment="Center" />
+            <Button Grid.Column="1" x:Name="SaveButton" Content="Zapisz" Click="SaveClicked" Margin="0,0,8,0" />
+            <Button Grid.Column="2" Content="Zamknij" Click="CloseClicked" />
+        </Grid>
+    </StackPanel>
+</Window>

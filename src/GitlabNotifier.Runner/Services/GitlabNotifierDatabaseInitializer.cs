@@ -1,4 +1,5 @@
 using GitlabNotifier.Data;
+using GitlabNotifier.Data.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -6,6 +7,7 @@ namespace GitlabNotifier.Runner.Services;
 
 public sealed class GitlabNotifierDatabaseInitializer(
     GitlabNotifierDbContext dbContext,
+    SettingsStore settingsStore,
     ILogger<GitlabNotifierDatabaseInitializer> logger)
 {
     public async Task EnsureInitializedAsync(CancellationToken cancellationToken = default)
@@ -17,6 +19,12 @@ public sealed class GitlabNotifierDatabaseInitializer(
             """ALTER TABLE "MergeRequests" ADD COLUMN "UnseenChangedAt" TEXT NULL;""", cancellationToken);
         await AddColumnIfMissingAsync("MergeRequests", "HasUnseenReviewReRequest",
             """ALTER TABLE "MergeRequests" ADD COLUMN "HasUnseenReviewReRequest" INTEGER NOT NULL DEFAULT 0;""", cancellationToken);
+        await AddColumnIfMissingAsync("MergeRequests", "DisplayedUnseenChangedAt",
+            """ALTER TABLE "MergeRequests" ADD COLUMN "DisplayedUnseenChangedAt" TEXT NULL;""", cancellationToken);
+        await AddColumnIfMissingAsync("MergeRequests", "LastNotificationDisplayedAt",
+            """ALTER TABLE "MergeRequests" ADD COLUMN "LastNotificationDisplayedAt" TEXT NULL;""", cancellationToken);
+        await AddColumnIfMissingAsync("MergeRequests", "NotificationDisplayCount",
+            """ALTER TABLE "MergeRequests" ADD COLUMN "NotificationDisplayCount" INTEGER NOT NULL DEFAULT 0;""", cancellationToken);
         await dbContext.Database.ExecuteSqlRawAsync(
             """
             CREATE TABLE IF NOT EXISTS "ReviewRequestNoteBaselines" (
@@ -33,6 +41,19 @@ public sealed class GitlabNotifierDatabaseInitializer(
             """ALTER TABLE "ReviewRequestNoteBaselines" ADD COLUMN "IsReviewer" INTEGER NOT NULL DEFAULT 1;""", cancellationToken);
         await AddColumnIfMissingAsync("ReviewRequestNoteBaselines", "PendingSince",
             """ALTER TABLE "ReviewRequestNoteBaselines" ADD COLUMN "PendingSince" TEXT NULL;""", cancellationToken);
+        await dbContext.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "NotifierSettings" (
+                "Id" INTEGER NOT NULL PRIMARY KEY,
+                "NotificationDurationSeconds" INTEGER NOT NULL,
+                "NotificationDisplayLimit" INTEGER NULL,
+                "NotificationReminderIntervalSeconds" INTEGER NOT NULL,
+                "PollIntervalSeconds" INTEGER NOT NULL,
+                "ProtectedApiKey" BLOB NULL
+            );
+            """,
+            cancellationToken);
+        await settingsStore.EnsureDefaultsAsync(cancellationToken);
     }
 
     private async Task AddColumnIfMissingAsync(

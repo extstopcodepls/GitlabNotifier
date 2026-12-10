@@ -28,6 +28,12 @@ public sealed class MergeRequestEntity
 
     public DateTimeOffset? UnseenChangedAt { get; set; }
 
+    public DateTimeOffset? DisplayedUnseenChangedAt { get; set; }
+
+    public DateTimeOffset? LastNotificationDisplayedAt { get; set; }
+
+    public long NotificationDisplayCount { get; set; }
+
     public List<MergeRequestAssigneeEntity> Assignees { get; set; } = [];
 
     public List<MergeRequestReviewerEntity> Reviewers { get; set; } = [];

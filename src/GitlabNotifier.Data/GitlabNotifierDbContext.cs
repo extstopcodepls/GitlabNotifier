@@ -18,6 +18,8 @@ public sealed class GitlabNotifierDbContext(DbContextOptions<GitlabNotifierDbCon
 
     public DbSet<ReviewRequestNoteBaselineEntity> ReviewRequestNoteBaselines => Set<ReviewRequestNoteBaselineEntity>();
 
+    public DbSet<NotifierSettingsEntity> NotifierSettings => Set<NotifierSettingsEntity>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<GitlabUserEntity>(entity =>

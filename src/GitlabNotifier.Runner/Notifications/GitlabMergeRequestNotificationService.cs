@@ -1,160 +1,192 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using Avalonia.Threading;
 using GitlabNotifier.Data;
+using GitlabNotifier.Data.Entities;
 using GitlabNotifier.Runner.Configuration;
 using GitlabNotifier.Runner.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 
 namespace GitlabNotifier.Runner.Notifications;
 
 public sealed class GitlabMergeRequestNotificationService(
     IOptions<GitlabOptions> gitlabOptions,
-    IOptions<RunnerOptions> runnerOptions,
     IServiceScopeFactory serviceScopeFactory,
     ILogger<GitlabMergeRequestNotificationService> logger)
-    : IHostedService, IGitlabMergeRequestNotificationService
 {
-    private CancellationTokenSource? _notificationLoopCancellationTokenSource;
-    private Task? _notificationLoopTask;
-    private readonly SemaphoreSlim _notificationSemaphore = new(1, 1);
-    private bool _avaloniaInitialized;
+    private NotificationWindow? _activeWindow;
 
-    public Task StartAsync(CancellationToken cancellationToken)
+    public void CloseActiveWindow() => _activeWindow?.Close();
+
+    public async Task RunAsync(
+        NotifierSettings settings, ChannelReader<bool> changes, CancellationToken cancellationToken)
     {
-        logger.LogInformation("Initializing Avalonia notification system.");
-
-        _avaloniaInitialized = true;
-        logger.LogInformation("Avalonia notification system initialized.");
-
-        _notificationLoopCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _notificationLoopTask = RunNotificationLoopAsync(_notificationLoopCancellationTokenSource.Token);
-
-        return Task.CompletedTask;
-    }
-
-    public async Task StopAsync(CancellationToken cancellationToken)
-    {
-        logger.LogInformation("Stopping notification system.");
-
-        if (_notificationLoopCancellationTokenSource is not null)
-        {
-            await _notificationLoopCancellationTokenSource.CancelAsync();
-        }
-
-        if (_notificationLoopTask is not null)
+        while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                await _notificationLoopTask.WaitAsync(cancellationToken);
+                changes.TryRead(out _);
+                var (due, nextDisplayAt) = await GetDueNotificationsAsync(settings, cancellationToken);
+                if (due.Count > 0)
+                {
+                    await ShowAsync(due, settings.NotificationDurationSeconds, cancellationToken);
+                    continue;
+                }
+
+                if (nextDisplayAt is null)
+                {
+                    await changes.WaitToReadAsync(cancellationToken);
+                }
+                else
+                {
+                    var delay = nextDisplayAt.Value - DateTimeOffset.UtcNow;
+                    if (delay > TimeSpan.Zero)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        timeout.CancelAfter(delay);
+                        try
+                        {
+                            await changes.WaitToReadAsync(timeout.Token);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            // A reminder has become due.
+                        }
+                    }
+                }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                return;
             }
-        }
-    }
-
-    public async Task NotifyAsync(
-        GitlabMergeRequestCacheUpdateResult updateResult,
-        CancellationToken cancellationToken = default)
-    {
-        if (!updateResult.HasChanges)
-        {
-            return;
-        }
-
-        await ShowPendingMergeRequestNotificationAsync(cancellationToken);
-    }
-
-    private async Task RunNotificationLoopAsync(CancellationToken cancellationToken)
-    {
-        var reminderInterval = TimeSpan.FromSeconds(Math.Max(
-            1,
-            runnerOptions.Value.NotificationReminderIntervalSeconds));
-
-        logger.LogInformation(
-            "GitLab MR notification reminder loop started. Reminder interval: {ReminderInterval}.",
-            reminderInterval);
-
-        using var timer = new PeriodicTimer(reminderInterval);
-
-        try
-        {
-            while (await timer.WaitForNextTickAsync(cancellationToken))
+            catch (Exception ex)
             {
-                await ShowPendingMergeRequestNotificationAsync(cancellationToken);
+                logger.LogError(ex, "GitLab MR notification iteration failed.");
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            logger.LogInformation("GitLab MR notification reminder loop stopped.");
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "GitLab MR notification reminder loop failed.");
-        }
     }
 
-    private async Task ShowPendingMergeRequestNotificationAsync(CancellationToken cancellationToken)
+    private async Task<(List<MergeRequestChangeInfo> Due, DateTimeOffset? NextDisplayAt)> GetDueNotificationsAsync(
+        NotifierSettings settings, CancellationToken cancellationToken)
     {
-        await _notificationSemaphore.WaitAsync(cancellationToken);
+        using var scope = serviceScopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<GitlabNotifierDbContext>();
+        var pending = await dbContext.MergeRequests
+            .AsNoTracking()
+            .Where(mergeRequest => mergeRequest.HasUnseenChanges)
+            .ToListAsync(cancellationToken);
 
-        try
+        var now = DateTimeOffset.UtcNow;
+        var due = new List<MergeRequestChangeInfo>();
+        DateTimeOffset? nextDisplayAt = null;
+        foreach (var mergeRequest in pending.OrderByDescending(row => row.UnseenChangedAt ?? row.LastSeenAt))
         {
-            await ShowPendingMergeRequestNotificationCoreAsync(cancellationToken);
+            var isSameEvent = mergeRequest.DisplayedUnseenChangedAt == mergeRequest.UnseenChangedAt;
+            if (isSameEvent && settings.NotificationDisplayLimit is int limit && mergeRequest.NotificationDisplayCount >= limit)
+            {
+                continue;
+            }
+
+            var dueAt = isSameEvent
+                ? mergeRequest.LastNotificationDisplayedAt?.AddSeconds(settings.NotificationReminderIntervalSeconds)
+                : null;
+            if (dueAt > now)
+            {
+                if (nextDisplayAt is null || dueAt < nextDisplayAt)
+                {
+                    nextDisplayAt = dueAt;
+                }
+                continue;
+            }
+
+            due.Add(new MergeRequestChangeInfo
+            {
+                Id = mergeRequest.Id,
+                Iid = mergeRequest.Iid,
+                ProjectId = mergeRequest.ProjectId,
+                Title = mergeRequest.Title,
+                WebUrl = mergeRequest.WebUrl,
+                HasUnseenReviewReRequest = mergeRequest.HasUnseenReviewReRequest,
+                UnseenChangedAt = mergeRequest.UnseenChangedAt
+            });
         }
-        finally
-        {
-            _notificationSemaphore.Release();
-        }
+
+        return (due, nextDisplayAt);
     }
 
-    private async Task ShowPendingMergeRequestNotificationCoreAsync(CancellationToken cancellationToken)
+    private async Task ShowAsync(
+        IReadOnlyCollection<MergeRequestChangeInfo> due, int durationSeconds, CancellationToken cancellationToken)
     {
-        if (!_avaloniaInitialized)
-        {
-            logger.LogWarning("Avalonia is not initialized. Skipping notification.");
-            return;
-        }
-
-        var pendingMergeRequests = await GetPendingMergeRequestsAsync(cancellationToken);
-
-        if (pendingMergeRequests.Count == 0)
-        {
-            logger.LogDebug("No unseen GitLab MRs pending notification.");
-            return;
-        }
-
-        var title = pendingMergeRequests.Count == 1
+        var title = due.Count == 1
             ? "GitLab merge request changed"
             : "GitLab merge requests changed";
 
-        logger.LogInformation(
-            "Showing Avalonia notification for unseen GitLab MRs. Count: {Count}.",
-            pendingMergeRequests.Count);
-
-        // Show notification on the Avalonia UI thread
-        await Dispatcher.UIThread.InvokeAsync(() =>
+        var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var displayedAt = await Dispatcher.UIThread.InvokeAsync(() =>
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var acknowledged = false;
             var window = new NotificationWindow(
                 title: title,
-                mergeRequests: pendingMergeRequests,
-                autoDismissAfter: TimeSpan.FromSeconds(10),
+                mergeRequests: due,
+                autoDismissAfter: TimeSpan.FromSeconds(durationSeconds),
                 onActivated: mergeRequest =>
                 {
-                    _ = MarkMergeRequestsSeenAsync(pendingMergeRequests);
+                    acknowledged = true;
                     OpenMergeRequest(mergeRequest);
                 },
-                onDismissed: () => _ = MarkMergeRequestsSeenAsync(pendingMergeRequests));
+                onDismissed: () => acknowledged = true);
 
+            window.Closed += (_, _) =>
+            {
+                _activeWindow = null;
+                closed.TrySetResult(acknowledged);
+            };
+            _activeWindow = window;
             window.Show();
             PlayNotificationSound();
+            return DateTimeOffset.UtcNow;
         }, DispatcherPriority.Normal, cancellationToken);
+
+        // A displayed notification still counts when the settings window pauses the session.
+        try
+        {
+            await RecordDisplaysAsync(due, displayedAt);
+        }
+        finally
+        {
+            if (await closed.Task.WaitAsync(cancellationToken))
+            {
+                await MarkMergeRequestsSeenAsync(due);
+            }
+        }
     }
+
+    private async Task RecordDisplaysAsync(
+        IReadOnlyCollection<MergeRequestChangeInfo> displayedMergeRequests, DateTimeOffset displayedAt)
+    {
+        using var scope = serviceScopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<GitlabNotifierDbContext>();
+        await using var transaction = await dbContext.Database.BeginTransactionAsync();
+        foreach (var displayed in displayedMergeRequests)
+        {
+            await FindUnseenEvent(dbContext, displayed).ExecuteUpdateAsync(setters => setters
+                .SetProperty(row => row.NotificationDisplayCount, row =>
+                    row.DisplayedUnseenChangedAt == displayed.UnseenChangedAt ? row.NotificationDisplayCount + 1 : 1)
+                .SetProperty(row => row.DisplayedUnseenChangedAt, displayed.UnseenChangedAt)
+                .SetProperty(row => row.LastNotificationDisplayedAt, displayedAt));
+        }
+        await transaction.CommitAsync();
+    }
+
+    private static IQueryable<MergeRequestEntity> FindUnseenEvent(
+        GitlabNotifierDbContext dbContext, MergeRequestChangeInfo displayed) => dbContext.MergeRequests
+        .Where(row => row.Id == displayed.Id && row.HasUnseenChanges && row.UnseenChangedAt == displayed.UnseenChangedAt);
 
     private void PlayNotificationSound()
     {
@@ -181,43 +213,6 @@ public sealed class GitlabMergeRequestNotificationService(
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PlaySound(string sound, IntPtr module, uint flags);
 
-    private async Task<IReadOnlyCollection<MergeRequestChangeInfo>> GetPendingMergeRequestsAsync(
-        CancellationToken cancellationToken)
-    {
-        using var scope = serviceScopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<GitlabNotifierDbContext>();
-
-        var pendingMergeRequests = await dbContext.MergeRequests
-            .AsNoTracking()
-            .Where(mergeRequest => mergeRequest.HasUnseenChanges)
-            .Select(mergeRequest => new PendingMergeRequestNotificationInfo
-            {
-                Id = mergeRequest.Id,
-                Iid = mergeRequest.Iid,
-                ProjectId = mergeRequest.ProjectId,
-                Title = mergeRequest.Title,
-                WebUrl = mergeRequest.WebUrl,
-                LastSeenAt = mergeRequest.LastSeenAt,
-                HasUnseenReviewReRequest = mergeRequest.HasUnseenReviewReRequest,
-                UnseenChangedAt = mergeRequest.UnseenChangedAt
-            })
-            .ToListAsync(cancellationToken);
-
-        return pendingMergeRequests
-            .OrderByDescending(mergeRequest => mergeRequest.UnseenChangedAt ?? mergeRequest.LastSeenAt)
-            .Select(mergeRequest => new MergeRequestChangeInfo
-            {
-                Id = mergeRequest.Id,
-                Iid = mergeRequest.Iid,
-                ProjectId = mergeRequest.ProjectId,
-                Title = mergeRequest.Title,
-                WebUrl = mergeRequest.WebUrl,
-                HasUnseenReviewReRequest = mergeRequest.HasUnseenReviewReRequest,
-                UnseenChangedAt = mergeRequest.UnseenChangedAt
-            })
-            .ToList();
-    }
-
     private async Task MarkMergeRequestsSeenAsync(IReadOnlyCollection<MergeRequestChangeInfo> displayedMergeRequests)
     {
         try
@@ -227,10 +222,7 @@ public sealed class GitlabMergeRequestNotificationService(
             var acknowledgedCount = 0;
             foreach (var displayed in displayedMergeRequests)
             {
-                acknowledgedCount += await dbContext.MergeRequests
-                    .Where(mergeRequest => mergeRequest.Id == displayed.Id
-                        && mergeRequest.HasUnseenChanges
-                        && mergeRequest.UnseenChangedAt == displayed.UnseenChangedAt)
+                acknowledgedCount += await FindUnseenEvent(dbContext, displayed)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(mergeRequest => mergeRequest.HasUnseenChanges, false)
                         .SetProperty(mergeRequest => mergeRequest.HasUnseenReviewReRequest, false)
@@ -249,12 +241,11 @@ public sealed class GitlabMergeRequestNotificationService(
 
     private void OpenMergeRequest(MergeRequestChangeInfo mergeRequest)
     {
-        var url = string.IsNullOrWhiteSpace(mergeRequest.WebUrl)
-            ? BuildMergeRequestsDashboardUrl(gitlabOptions.Value.Url)
-            : mergeRequest.WebUrl;
-
         try
         {
+            var url = string.IsNullOrWhiteSpace(mergeRequest.WebUrl)
+                ? BuildMergeRequestsDashboardUrl(gitlabOptions.Value.Url)
+                : mergeRequest.WebUrl;
             logger.LogInformation("Opening GitLab merge request from notification click. Url: {Url}", url);
             Process.Start(new ProcessStartInfo(url)
             {
@@ -263,7 +254,7 @@ public sealed class GitlabMergeRequestNotificationService(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to open GitLab merge request: {Url}", url);
+            logger.LogError(ex, "Failed to open GitLab merge request {ProjectId}/{Iid}.", mergeRequest.ProjectId, mergeRequest.Iid);
         }
     }
 
@@ -276,21 +267,4 @@ public sealed class GitlabMergeRequestNotificationService(
         return new Uri(baseUri, "dashboard/merge_requests").AbsoluteUri;
     }
 
-    private sealed class PendingMergeRequestNotificationInfo
-    {
-        public long Id { get; init; }
-
-        public long Iid { get; init; }
-
-        public long ProjectId { get; init; }
-
-        public string Title { get; init; } = string.Empty;
-
-        public string WebUrl { get; init; } = string.Empty;
-
-        public DateTimeOffset LastSeenAt { get; init; }
-
-        public bool HasUnseenReviewReRequest { get; init; }
-        public DateTimeOffset? UnseenChangedAt { get; init; }
-    }
 }
