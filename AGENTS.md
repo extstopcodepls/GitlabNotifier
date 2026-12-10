@@ -22,8 +22,8 @@ These instructions apply to the entire repository rooted at `D:\Projects\GitlabN
 - Publish app: `.\publish.ps1 -OutputDir <path>`
 
 ## Configuration
-- Configure `ConnectionStrings:GitlabNotifier` and `Gitlab:Url` in `src/GitlabNotifier.Runner/appsettings.json`.
-- Configure polling, notification timing, and the API key in the settings window. These settings are stored in SQLite.
+- Configure `ConnectionStrings:GitlabNotifier` in `src/GitlabNotifier.Runner/appsettings.json`. Its `Gitlab:Url` value seeds SQLite databases without a saved instance URL.
+- Configure the GitLab instance URL, polling, notification timing, and the API key in the settings window. These settings are stored in SQLite.
 
 ## Security
 - Treat the GitLab API key as a secret. The runner encrypts it for the current Windows user. Do not commit real credentials.

@@ -12,19 +12,33 @@ public sealed class SettingsStore(GitlabNotifierDbContext dbContext, IConfigurat
 {
     public async Task EnsureDefaultsAsync(CancellationToken cancellationToken)
     {
-        if (await dbContext.NotifierSettings.AnyAsync(cancellationToken))
+        var row = await dbContext.NotifierSettings.FindAsync([NotifierSettingsEntity.DefaultId], cancellationToken);
+        if (row is not null && row.GitlabUrl.Length > 0)
         {
             return;
         }
 
-        var defaults = new NotifierSettingsEntity();
-        var legacyApiKey = configuration["Gitlab:ApiKey"];
-        if (!string.IsNullOrWhiteSpace(legacyApiKey))
+        var hasConfiguredUrl = NotifierSettings.TryNormalizeGitlabUrl(configuration["Gitlab:Url"], out var configuredUrl);
+        var settings = row ?? new NotifierSettingsEntity();
+        settings.GitlabUrl = hasConfiguredUrl ? configuredUrl : "https://gitlab.com/";
+        if (hasConfiguredUrl)
         {
-            defaults.ProtectedApiKey = await ProtectApiKeyAsync(legacyApiKey);
+            if (row is null && configuration["Gitlab:ApiKey"] is { } legacyApiKey && !string.IsNullOrWhiteSpace(legacyApiKey))
+            {
+                settings.ProtectedApiKey = await ProtectApiKeyAsync(legacyApiKey);
+            }
+
+            if (settings.ProtectedApiKey is not null)
+            {
+                settings.ApiKeyGitlabUrl = settings.GitlabUrl;
+            }
         }
 
-        dbContext.NotifierSettings.Add(defaults);
+        if (row is null)
+        {
+            dbContext.NotifierSettings.Add(settings);
+        }
+
         await dbContext.SaveChangesAsync(cancellationToken);
     }
 
@@ -35,7 +49,8 @@ public sealed class SettingsStore(GitlabNotifierDbContext dbContext, IConfigurat
             settings.NotificationDisplayLimit,
             settings.NotificationReminderIntervalSeconds,
             settings.PollIntervalSeconds,
-            settings.ProtectedApiKey != null))
+            settings.ProtectedApiKey != null && settings.ApiKeyGitlabUrl == settings.GitlabUrl,
+            settings.GitlabUrl))
         .SingleAsync();
 
     public async Task<NotifierSettings> SaveAsync(NotifierSettings settings, string? newApiKey)
@@ -44,22 +59,25 @@ public sealed class SettingsStore(GitlabNotifierDbContext dbContext, IConfigurat
         if (!string.IsNullOrWhiteSpace(newApiKey))
         {
             row.ProtectedApiKey = await ProtectApiKeyAsync(newApiKey);
+            row.ApiKeyGitlabUrl = settings.GitlabUrl;
         }
 
+        row.GitlabUrl = settings.GitlabUrl;
         row.NotificationDurationSeconds = settings.NotificationDurationSeconds;
         row.NotificationDisplayLimit = settings.NotificationDisplayLimit;
         row.NotificationReminderIntervalSeconds = settings.NotificationReminderIntervalSeconds;
         row.PollIntervalSeconds = settings.PollIntervalSeconds;
         await dbContext.SaveChangesAsync();
-        return settings with { HasApiKey = row.ProtectedApiKey is not null };
+        return settings with { HasApiKey = row.ProtectedApiKey is not null && row.ApiKeyGitlabUrl == row.GitlabUrl };
     }
 
-    public async Task<string> ReadApiKeyAsync(CancellationToken cancellationToken)
+    public async Task<string> ReadApiKeyAsync(string gitlabUrl, CancellationToken cancellationToken)
     {
         var protectedKey = await dbContext.NotifierSettings
-            .Where(settings => settings.Id == NotifierSettingsEntity.DefaultId)
+            .Where(settings => settings.Id == NotifierSettingsEntity.DefaultId
+                && settings.GitlabUrl == gitlabUrl && settings.ApiKeyGitlabUrl == gitlabUrl)
             .Select(settings => settings.ProtectedApiKey)
-            .SingleAsync(cancellationToken);
+            .SingleOrDefaultAsync(cancellationToken);
         if (protectedKey is null)
         {
             throw new InvalidOperationException("GitLab API key must be saved in settings.");

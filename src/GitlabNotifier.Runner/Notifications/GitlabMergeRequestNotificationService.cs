@@ -9,12 +9,10 @@ using GitlabNotifier.Runner.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 
 namespace GitlabNotifier.Runner.Notifications;
 
 public sealed class GitlabMergeRequestNotificationService(
-    IOptions<GitlabOptions> gitlabOptions,
     IServiceScopeFactory serviceScopeFactory,
     ILogger<GitlabMergeRequestNotificationService> logger)
 {
@@ -33,7 +31,7 @@ public sealed class GitlabMergeRequestNotificationService(
                 var (due, nextDisplayAt) = await GetDueNotificationsAsync(settings, cancellationToken);
                 if (due.Count > 0)
                 {
-                    await ShowAsync(due, settings.NotificationDurationSeconds, cancellationToken);
+                    await ShowAsync(due, settings, cancellationToken);
                     continue;
                 }
 
@@ -120,7 +118,7 @@ public sealed class GitlabMergeRequestNotificationService(
     }
 
     private async Task ShowAsync(
-        IReadOnlyCollection<MergeRequestChangeInfo> due, int durationSeconds, CancellationToken cancellationToken)
+        IReadOnlyCollection<MergeRequestChangeInfo> due, NotifierSettings settings, CancellationToken cancellationToken)
     {
         var title = due.Count == 1
             ? "GitLab merge request changed"
@@ -134,11 +132,11 @@ public sealed class GitlabMergeRequestNotificationService(
             var window = new NotificationWindow(
                 title: title,
                 mergeRequests: due,
-                autoDismissAfter: TimeSpan.FromSeconds(durationSeconds),
+                autoDismissAfter: TimeSpan.FromSeconds(settings.NotificationDurationSeconds),
                 onActivated: mergeRequest =>
                 {
                     acknowledged = true;
-                    OpenMergeRequest(mergeRequest);
+                    OpenMergeRequest(mergeRequest, settings.GitlabUrl);
                 },
                 onDismissed: () => acknowledged = true);
 
@@ -239,12 +237,12 @@ public sealed class GitlabMergeRequestNotificationService(
         }
     }
 
-    private void OpenMergeRequest(MergeRequestChangeInfo mergeRequest)
+    private void OpenMergeRequest(MergeRequestChangeInfo mergeRequest, string gitlabUrl)
     {
         try
         {
             var url = string.IsNullOrWhiteSpace(mergeRequest.WebUrl)
-                ? BuildMergeRequestsDashboardUrl(gitlabOptions.Value.Url)
+                ? new Uri(new Uri(gitlabUrl, UriKind.Absolute), "dashboard/merge_requests").AbsoluteUri
                 : mergeRequest.WebUrl;
             logger.LogInformation("Opening GitLab merge request from notification click. Url: {Url}", url);
             Process.Start(new ProcessStartInfo(url)
@@ -256,15 +254,6 @@ public sealed class GitlabMergeRequestNotificationService(
         {
             logger.LogError(ex, "Failed to open GitLab merge request {ProjectId}/{Iid}.", mergeRequest.ProjectId, mergeRequest.Iid);
         }
-    }
-
-    private static string BuildMergeRequestsDashboardUrl(string gitlabUrl)
-    {
-        var baseUri = new Uri(gitlabUrl.EndsWith("/", StringComparison.Ordinal)
-            ? gitlabUrl
-            : $"{gitlabUrl}/");
-
-        return new Uri(baseUri, "dashboard/merge_requests").AbsoluteUri;
     }
 
 }

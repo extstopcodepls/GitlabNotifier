@@ -14,7 +14,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 
 internal static class Program
 {
@@ -29,8 +28,6 @@ internal static class Program
             ContentRootPath = File.Exists("appsettings.json") ? null : AppContext.BaseDirectory
         });
 
-        builder.Services.Configure<GitlabOptions>(builder.Configuration.GetRequiredSection("Gitlab"));
-
         builder.Logging.ClearProviders();
         builder.Logging.AddConfiguration(builder.Configuration.GetRequiredSection("Logging"));
         builder.Logging.AddSimpleConsole(options =>
@@ -43,18 +40,9 @@ internal static class Program
             options.UseSqlite(builder.Configuration.GetConnectionString("GitlabNotifier")
                 ?? "Data Source=gitlab-notifier.db"));
 
-        builder.Services.AddHttpClient("GitLab", (serviceProvider, httpClient) =>
-        {
-            var gitlabOptions = serviceProvider.GetRequiredService<IOptions<GitlabOptions>>().Value;
-
-            if (string.IsNullOrWhiteSpace(gitlabOptions.Url))
-            {
-                throw new InvalidOperationException("GitLab URL must be configured.");
-            }
-
-            httpClient.BaseAddress = EnsureTrailingSlash(new Uri(gitlabOptions.Url, UriKind.Absolute));
-            httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        });
+        builder.Services.AddHttpClient("GitLab", httpClient =>
+            httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json")))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 
         builder.Services.AddScoped<SettingsStore>();
         builder.Services.AddTransient<GitlabNotifierDatabaseInitializer>();
@@ -165,12 +153,5 @@ internal static class Program
         TrayIcon.SetIcons(Application.Current!, new TrayIcons { trayIcon });
         desktop.Startup += (_, _) => OpenSettings();
         desktop.Start(args);
-    }
-
-    static Uri EnsureTrailingSlash(Uri uri)
-    {
-        return uri.AbsoluteUri.EndsWith("/", StringComparison.Ordinal)
-            ? uri
-            : new Uri($"{uri.AbsoluteUri}/", UriKind.Absolute);
     }
 }

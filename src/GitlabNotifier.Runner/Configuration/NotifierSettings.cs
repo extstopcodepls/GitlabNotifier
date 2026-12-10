@@ -5,4 +5,23 @@ public sealed record NotifierSettings(
     int? NotificationDisplayLimit,
     int NotificationReminderIntervalSeconds,
     int PollIntervalSeconds,
-    bool HasApiKey);
+    bool HasApiKey,
+    string GitlabUrl)
+{
+    public static bool TryNormalizeGitlabUrl(string? input, out string url)
+    {
+        url = string.Empty;
+        if (!Uri.TryCreate(input?.Trim(), UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)
+            || string.IsNullOrEmpty(uri.Host)
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            return false;
+        }
+
+        url = uri.AbsoluteUri.TrimEnd('/') + "/";
+        return true;
+    }
+}

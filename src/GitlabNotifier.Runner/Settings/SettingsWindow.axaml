@@ -5,6 +5,10 @@
         Width="520" MinWidth="420" SizeToContent="Height"
         WindowStartupLocation="CenterScreen">
     <StackPanel Margin="24" Spacing="16">
+        <StackPanel Spacing="4">
+            <Label Target="{Binding #GitlabUrl}" Content="Adres instancji GitLaba" />
+            <TextBox x:Name="GitlabUrl" PlaceholderText="https://gitlab.example.com" />
+        </StackPanel>
         <Grid ColumnDefinitions="*,120" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto">
             <Label Grid.Row="0" Target="{Binding #NotificationDuration}"
                    VerticalAlignment="Center" Content="Czas wyświetlania (sekundy)" />

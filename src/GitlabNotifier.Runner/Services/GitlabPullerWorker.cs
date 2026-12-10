@@ -100,23 +100,23 @@ public sealed class GitlabPullerWorker(
         {
             await Task.WhenAll(
                 notificationService.RunAsync(settings, changes.Reader, cancellationToken),
-                PollAsync(settings.PollIntervalSeconds, changes.Writer, cancellationToken));
+                PollAsync(settings, changes.Writer, cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
     }
 
-    private async Task PollAsync(int intervalSeconds, ChannelWriter<bool> changes, CancellationToken cancellationToken)
+    private async Task PollAsync(NotifierSettings settings, ChannelWriter<bool> changes, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            await PullAndUpdateCacheAsync(changes, cancellationToken);
-            await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), cancellationToken);
+            await PullAndUpdateCacheAsync(settings.GitlabUrl, changes, cancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(settings.PollIntervalSeconds), cancellationToken);
         }
     }
 
-    private async Task PullAndUpdateCacheAsync(ChannelWriter<bool> changes, CancellationToken cancellationToken)
+    private async Task PullAndUpdateCacheAsync(string gitlabUrl, ChannelWriter<bool> changes, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.UtcNow;
 
@@ -125,8 +125,9 @@ public sealed class GitlabPullerWorker(
             logger.LogInformation("Starting GitLab runner poll iteration at {StartedAt}.", startedAt);
 
             using var scope = serviceScopeFactory.CreateScope();
-            var apiKey = await scope.ServiceProvider.GetRequiredService<SettingsStore>().ReadApiKeyAsync(cancellationToken);
+            var apiKey = await scope.ServiceProvider.GetRequiredService<SettingsStore>().ReadApiKeyAsync(gitlabUrl, cancellationToken);
             using var httpClient = httpClientFactory.CreateClient("GitLab");
+            httpClient.BaseAddress = new Uri(gitlabUrl, UriKind.Absolute);
             httpClient.DefaultRequestHeaders.Add("PRIVATE-TOKEN", apiKey);
             var gitlabDataPuller = new GitlabDataPuller(
                 RestService.For<IGitlabApiClient>(httpClient),

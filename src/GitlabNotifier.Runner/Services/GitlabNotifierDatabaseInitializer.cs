@@ -49,10 +49,16 @@ public sealed class GitlabNotifierDatabaseInitializer(
                 "NotificationDisplayLimit" INTEGER NULL,
                 "NotificationReminderIntervalSeconds" INTEGER NOT NULL,
                 "PollIntervalSeconds" INTEGER NOT NULL,
+                "GitlabUrl" TEXT NOT NULL DEFAULT '',
+                "ApiKeyGitlabUrl" TEXT NULL,
                 "ProtectedApiKey" BLOB NULL
             );
             """,
             cancellationToken);
+        await AddColumnIfMissingAsync("NotifierSettings", "GitlabUrl",
+            """ALTER TABLE "NotifierSettings" ADD COLUMN "GitlabUrl" TEXT NOT NULL DEFAULT '';""", cancellationToken);
+        await AddColumnIfMissingAsync("NotifierSettings", "ApiKeyGitlabUrl",
+            """ALTER TABLE "NotifierSettings" ADD COLUMN "ApiKeyGitlabUrl" TEXT NULL;""", cancellationToken);
         await settingsStore.EnsureDefaultsAsync(cancellationToken);
     }
 

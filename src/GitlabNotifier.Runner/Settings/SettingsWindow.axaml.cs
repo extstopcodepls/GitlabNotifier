@@ -23,6 +23,7 @@ public sealed partial class SettingsWindow : Window
         SavedSettings = settings;
         MonitoringRequested = monitoringRequested;
 
+        GitlabUrl.Text = settings.GitlabUrl;
         NotificationDuration.Text = settings.NotificationDurationSeconds.ToString();
         DisplayLimit.Text = (settings.NotificationDisplayLimit ?? 1).ToString();
         UnlimitedDisplays.IsChecked = settings.NotificationDisplayLimit is null;
@@ -39,7 +40,7 @@ public sealed partial class SettingsWindow : Window
     {
         if (!MonitoringRequested && !SavedSettings.HasApiKey)
         {
-            SaveStatus.Text = "Zapisz klucz API, aby uruchomić monitorowanie.";
+            SaveStatus.Text = "Zapisz klucz API dla tej instancji, aby uruchomić monitorowanie.";
             ApiKey.Focus();
             return;
         }
@@ -50,6 +51,13 @@ public sealed partial class SettingsWindow : Window
 
     private async void SaveClicked(object? sender, RoutedEventArgs e)
     {
+        if (!NotifierSettings.TryNormalizeGitlabUrl(GitlabUrl.Text, out var gitlabUrl))
+        {
+            SaveStatus.Text = "Wpisz pełny adres instancji GitLaba, zaczynający się od https:// lub http://.";
+            GitlabUrl.Focus();
+            return;
+        }
+
         var unlimited = UnlimitedDisplays.IsChecked == true;
         var displayLimit = 0;
         if (!TryReadPositiveInteger(NotificationDuration, MaxIntervalSeconds, out var duration)
@@ -75,12 +83,21 @@ public sealed partial class SettingsWindow : Window
         {
             using var scope = _scopeFactory.CreateScope();
             var settingsStore = scope.ServiceProvider.GetRequiredService<SettingsStore>();
+            var instanceChanged = gitlabUrl != SavedSettings.GitlabUrl;
             SavedSettings = await settingsStore.SaveAsync(
-                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, SavedSettings.HasApiKey),
+                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, SavedSettings.HasApiKey, gitlabUrl),
                 apiKey);
+            GitlabUrl.Text = SavedSettings.GitlabUrl;
             ApiKey.Clear();
             RefreshApiKeyPlaceholder();
-            SaveStatus.Text = "Ustawienia zostały zapisane.";
+            if (!SavedSettings.HasApiKey)
+            {
+                MonitoringRequested = false;
+                RefreshMonitoringStatus();
+            }
+            SaveStatus.Text = instanceChanged && !SavedSettings.HasApiKey
+                ? "Ustawienia zostały zapisane. Dodaj klucz API dla tej instancji, aby uruchomić monitorowanie."
+                : "Ustawienia zostały zapisane.";
         }
         catch (Exception ex)
         {
