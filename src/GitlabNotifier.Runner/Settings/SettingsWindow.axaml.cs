@@ -10,17 +10,26 @@ namespace GitlabNotifier.Runner.Settings;
 public sealed partial class SettingsWindow : Window
 {
     private const int MaxIntervalSeconds = int.MaxValue / 1000;
-    private readonly IServiceScopeFactory _scopeFactory;
-    private readonly ILogger<SettingsWindow> _logger;
+    private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly ILogger<SettingsWindow>? _logger;
+    private NotifierSettings? _savedSettings;
     private bool _saving;
+
+    public SettingsWindow()
+    {
+        InitializeComponent();
+        SaveButton.IsEnabled = false;
+        ToggleMonitoring.IsEnabled = false;
+        RefreshMonitoringStatus();
+    }
 
     public SettingsWindow(
         NotifierSettings settings, bool monitoringRequested, IServiceScopeFactory scopeFactory, ILogger<SettingsWindow> logger)
+        : this()
     {
-        InitializeComponent();
         _scopeFactory = scopeFactory;
         _logger = logger;
-        SavedSettings = settings;
+        _savedSettings = settings;
         MonitoringRequested = monitoringRequested;
 
         GitlabUrl.Text = settings.GitlabUrl;
@@ -31,14 +40,17 @@ public sealed partial class SettingsWindow : Window
         PollInterval.Text = settings.PollIntervalSeconds.ToString();
         RefreshApiKeyPlaceholder();
         RefreshMonitoringStatus();
+        SaveButton.IsEnabled = true;
+        ToggleMonitoring.IsEnabled = true;
     }
 
-    public NotifierSettings SavedSettings { get; private set; }
+    public NotifierSettings SavedSettings => _savedSettings
+        ?? throw new InvalidOperationException("The settings window was created without application settings.");
     public bool MonitoringRequested { get; private set; }
 
     private void ToggleMonitoringClicked(object? sender, RoutedEventArgs e)
     {
-        if (!MonitoringRequested && !SavedSettings.HasApiKey)
+        if (!MonitoringRequested && _savedSettings?.HasApiKey != true)
         {
             SaveStatus.Text = "Zapisz klucz API dla tej instancji, aby uruchomić monitorowanie.";
             ApiKey.Focus();
@@ -51,6 +63,11 @@ public sealed partial class SettingsWindow : Window
 
     private async void SaveClicked(object? sender, RoutedEventArgs e)
     {
+        if (_scopeFactory is null)
+        {
+            return;
+        }
+
         if (!NotifierSettings.TryNormalizeGitlabUrl(GitlabUrl.Text, out var gitlabUrl))
         {
             SaveStatus.Text = "Wpisz pełny adres instancji GitLaba, zaczynający się od https:// lub http://.";
@@ -84,7 +101,7 @@ public sealed partial class SettingsWindow : Window
             using var scope = _scopeFactory.CreateScope();
             var settingsStore = scope.ServiceProvider.GetRequiredService<SettingsStore>();
             var instanceChanged = gitlabUrl != SavedSettings.GitlabUrl;
-            SavedSettings = await settingsStore.SaveAsync(
+            _savedSettings = await settingsStore.SaveAsync(
                 new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, SavedSettings.HasApiKey, gitlabUrl),
                 apiKey);
             GitlabUrl.Text = SavedSettings.GitlabUrl;
@@ -101,7 +118,7 @@ public sealed partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to save notifier settings.");
+            _logger?.LogError(ex, "Failed to save notifier settings.");
             SaveStatus.Text = "Nie udało się zapisać ustawień. Spróbuj ponownie.";
         }
         finally
