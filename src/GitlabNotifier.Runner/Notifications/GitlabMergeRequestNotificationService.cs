@@ -151,7 +151,7 @@ public sealed class GitlabMergeRequestNotificationService(
             return DateTimeOffset.UtcNow;
         }, DispatcherPriority.Normal, cancellationToken);
 
-        // A displayed notification still counts when the settings window pauses the session.
+        // A displayed notification still counts when monitoring stops or restarts.
         try
         {
             await RecordDisplaysAsync(due, displayedAt);

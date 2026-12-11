@@ -47,10 +47,11 @@ public sealed partial class SettingsWindow : Window
     public NotifierSettings SavedSettings => _savedSettings
         ?? throw new InvalidOperationException("The settings window was created without application settings.");
     public bool MonitoringRequested { get; private set; }
+    public event EventHandler? MonitoringChanged;
 
     private void ToggleMonitoringClicked(object? sender, RoutedEventArgs e)
     {
-        if (!MonitoringRequested && _savedSettings?.HasApiKey != true)
+        if (!MonitoringRequested && _savedSettings?.CanMonitor != true)
         {
             SaveStatus.Text = "Zapisz klucz API dla tej instancji, aby uruchomić monitorowanie.";
             ApiKey.Focus();
@@ -59,6 +60,7 @@ public sealed partial class SettingsWindow : Window
 
         MonitoringRequested = !MonitoringRequested;
         RefreshMonitoringStatus();
+        MonitoringChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private async void SaveClicked(object? sender, RoutedEventArgs e)
@@ -100,17 +102,19 @@ public sealed partial class SettingsWindow : Window
         {
             using var scope = _scopeFactory.CreateScope();
             var settingsStore = scope.ServiceProvider.GetRequiredService<SettingsStore>();
-            var instanceChanged = gitlabUrl != SavedSettings.GitlabUrl;
+            var previousSettings = SavedSettings;
+            var instanceChanged = gitlabUrl != previousSettings.GitlabUrl;
             _savedSettings = await settingsStore.SaveAsync(
-                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, SavedSettings.HasApiKey, gitlabUrl),
+                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, previousSettings.HasApiKey, gitlabUrl),
                 apiKey);
             GitlabUrl.Text = SavedSettings.GitlabUrl;
             ApiKey.Clear();
             RefreshApiKeyPlaceholder();
-            if (!SavedSettings.HasApiKey)
+            MonitoringRequested = SavedSettings.CanMonitor && (MonitoringRequested || !previousSettings.CanMonitor);
+            RefreshMonitoringStatus();
+            if (SavedSettings != previousSettings || !string.IsNullOrEmpty(apiKey))
             {
-                MonitoringRequested = false;
-                RefreshMonitoringStatus();
+                MonitoringChanged?.Invoke(this, EventArgs.Empty);
             }
             SaveStatus.Text = instanceChanged && !SavedSettings.HasApiKey
                 ? "Ustawienia zostały zapisane. Dodaj klucz API dla tej instancji, aby uruchomić monitorowanie."
@@ -148,7 +152,7 @@ public sealed partial class SettingsWindow : Window
     {
         ToggleMonitoring.Content = MonitoringRequested ? "Stop" : "Start";
         MonitoringStatus.Text = MonitoringRequested
-            ? "Monitorowanie wznowi się po zamknięciu ustawień."
+            ? "Monitorowanie jest aktywne."
             : "Monitorowanie jest zatrzymane.";
     }
 

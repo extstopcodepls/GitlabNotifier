@@ -8,6 +8,8 @@ public sealed record NotifierSettings(
     bool HasApiKey,
     string GitlabUrl)
 {
+    public bool CanMonitor => HasApiKey && TryNormalizeGitlabUrl(GitlabUrl, out _);
+
     public static bool TryNormalizeGitlabUrl(string? input, out string url)
     {
         url = string.Empty;

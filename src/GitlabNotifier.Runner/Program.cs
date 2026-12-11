@@ -100,8 +100,7 @@ internal static class Program
         var scopeFactory = services.GetRequiredService<IServiceScopeFactory>();
         var logger = services.GetRequiredService<ILogger<SettingsWindow>>();
         SettingsWindow? window = null;
-        var monitoringRequested = false;
-        var exiting = false;
+        var monitoringRequested = settings.CanMonitor;
 
         void OpenSettings()
         {
@@ -112,21 +111,20 @@ internal static class Program
                 return;
             }
 
-            worker.Pause();
-            notifications.CloseActiveWindow();
-
             var openedWindow = new SettingsWindow(settings, monitoringRequested, scopeFactory, logger);
             window = openedWindow;
-            openedWindow.Closing += (_, e) =>
+            openedWindow.Closed += (_, _) => window = null;
+            openedWindow.MonitoringChanged += (_, _) =>
             {
-                exiting |= e.CloseReason is WindowCloseReason.ApplicationShutdown or WindowCloseReason.OSShutdown;
-            };
-            openedWindow.Closed += (_, _) =>
-            {
-                window = null;
+                if (monitoringRequested)
+                {
+                    worker.Pause();
+                    notifications.CloseActiveWindow();
+                }
+
                 settings = openedWindow.SavedSettings;
                 monitoringRequested = openedWindow.MonitoringRequested;
-                if (monitoringRequested && !exiting)
+                if (monitoringRequested)
                 {
                     worker.Resume(settings);
                 }
@@ -137,11 +135,7 @@ internal static class Program
         var openMenuItem = new NativeMenuItem("Ustawienia");
         openMenuItem.Click += (_, _) => OpenSettings();
         var exitMenuItem = new NativeMenuItem("Zakończ");
-        exitMenuItem.Click += (_, _) =>
-        {
-            exiting = true;
-            desktop.Shutdown();
-        };
+        exitMenuItem.Click += (_, _) => desktop.Shutdown();
         using var iconStream = AssetLoader.Open(new Uri("avares://GitlabNotifier.Runner/Assets/gitlab-logo.ico"));
         using var trayIcon = new TrayIcon
         {
@@ -151,7 +145,17 @@ internal static class Program
         };
         trayIcon.Clicked += (_, _) => OpenSettings();
         TrayIcon.SetIcons(Application.Current!, new TrayIcons { trayIcon });
-        desktop.Startup += (_, _) => OpenSettings();
+        desktop.Startup += (_, _) =>
+        {
+            if (monitoringRequested)
+            {
+                worker.Resume(settings);
+            }
+            else
+            {
+                OpenSettings();
+            }
+        };
         desktop.Start(args);
     }
 }
