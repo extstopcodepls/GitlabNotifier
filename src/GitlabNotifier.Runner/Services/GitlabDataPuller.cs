@@ -16,18 +16,31 @@ public sealed class GitlabDataPuller(
     private const string OpenedState = "opened";
 
     public async Task<GitlabMergeRequestsData> GetMergeRequestsForCurrentUserAsync(
+        bool ignoreOwnActions,
         CancellationToken cancellationToken = default)
     {
         logger.LogInformation("Starting GitLab merge request pull.");
 
-        var assignedToUser = await GetMergeRequestsAsync("assigned_to_me", cancellationToken);
         var observedAt = DateTimeOffset.UtcNow;
+        var assignedToUser = await GetMergeRequestsAsync("assigned_to_me", cancellationToken);
+        var reviewObservedAt = DateTimeOffset.UtcNow;
         var reviewerForUser = await GetMergeRequestsAsync("reviews_for_me", cancellationToken);
-        var noteScan = await TryGetReviewRequestNotesAsync(reviewerForUser, observedAt, cancellationToken);
+        var currentUser = reviewerForUser.Count > 0 || (ignoreOwnActions && assignedToUser.Count > 0)
+            ? await TryGetCurrentUserAsync(cancellationToken)
+            : null;
+        var noteScan = currentUser is not null && !string.IsNullOrWhiteSpace(currentUser.Username)
+            ? await TryGetReviewRequestNotesAsync(reviewerForUser, currentUser, reviewObservedAt, cancellationToken)
+            : [];
+        var activity = ignoreOwnActions && currentUser is not null
+            ? await ReadActivityAsync(assignedToUser.Concat(reviewerForUser), cancellationToken)
+            : new Dictionary<long, MergeRequestActivity>();
         var approvalsByMergeRequest = new Dictionary<(long ProjectId, long Iid), IReadOnlyCollection<MergeRequestApprovalInfo>>();
 
         var result = new GitlabMergeRequestsData
         {
+            ObservedAt = observedAt,
+            CurrentUser = currentUser,
+            ActivityByMergeRequest = activity,
             AssignedToUser = await AddApprovalInfoAsync(
                 assignedToUser,
                 approvalsByMergeRequest,
@@ -47,32 +60,34 @@ public sealed class GitlabDataPuller(
         return result;
     }
 
+    private async Task<GitlabUser?> TryGetCurrentUserAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await gitlabApiClient.GetCurrentUserAsync(cancellationToken);
+            if (response.IsSuccessStatusCode && response.Content is { Id: > 0 } user)
+            {
+                return user;
+            }
+
+            logger.LogWarning("Could not identify the current GitLab user. Status: {Status}.", response.StatusCode);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Could not identify the current GitLab user.");
+        }
+
+        return null;
+    }
+
     private async Task<IReadOnlyCollection<ReviewRequestNoteScan>> TryGetReviewRequestNotesAsync(
         IReadOnlyCollection<GitlabMergeRequest> reviewerMergeRequests,
+        GitlabUser currentUser,
         DateTimeOffset observedAt,
         CancellationToken cancellationToken)
     {
         if (reviewerMergeRequests.Count == 0)
         {
-            return [];
-        }
-
-        GitlabUser currentUser;
-        try
-        {
-            using var response = await gitlabApiClient.GetCurrentUserAsync(cancellationToken);
-            if (!response.IsSuccessStatusCode || response.Content is not { Id: > 0 } user
-                || string.IsNullOrWhiteSpace(user.Username))
-            {
-                logger.LogWarning("Could not identify the GitLab reviewer. Status: {Status}.", response.StatusCode);
-                return [];
-            }
-
-            currentUser = user;
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            logger.LogWarning(ex, "Could not identify the GitLab reviewer.");
             return [];
         }
 
@@ -117,9 +132,47 @@ public sealed class GitlabDataPuller(
         GitlabMergeRequest mergeRequest, GitlabUser currentUser, ReviewRequestNoteCursor? cursor,
         DateTimeOffset observedAt, CancellationToken cancellationToken)
     {
-        var notes = new Dictionary<long, GitlabNote>();
         var lastNoteId = cursor?.LastNoteId ?? 0;
         var observedSince = cursor is null ? observedAt : cursor.PendingSince;
+        var pageScan = await ReadNotesAsync(mergeRequest, lastNoteId, observedSince, firstPageOnly: false, cancellationToken);
+        return pageScan is { } scan
+            ? new ReviewRequestNoteScan(mergeRequest.Id, currentUser, cursor, observedAt, scan.LatestNoteId, scan.Notes)
+            : null;
+    }
+
+    private async Task<Dictionary<long, MergeRequestActivity>> ReadActivityAsync(
+        IEnumerable<GitlabMergeRequest> mergeRequests, CancellationToken cancellationToken)
+    {
+        var lastSeen = await dbContext.MergeRequests
+            .ToDictionaryAsync(mergeRequest => mergeRequest.Id, mergeRequest => mergeRequest.LastSeenAt, cancellationToken);
+        var previousPoll = lastSeen.Values.Select(seenAt => (DateTimeOffset?)seenAt).Max();
+        var activity = new Dictionary<long, MergeRequestActivity>();
+        foreach (var mergeRequest in mergeRequests.Where(IsOpened).DistinctBy(mergeRequest => mergeRequest.Id))
+        {
+            var since = lastSeen.TryGetValue(mergeRequest.Id, out var seenAt) ? seenAt : previousPoll;
+            try
+            {
+                var scan = await ReadNotesAsync(mergeRequest, 0, since, firstPageOnly: since is null, cancellationToken);
+                if (scan is { } result)
+                {
+                    activity.Add(mergeRequest.Id, new MergeRequestActivity(since, result.Notes));
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "Could not read GitLab activity for {ProjectId}!{Iid}.",
+                    mergeRequest.ProjectId, mergeRequest.Iid);
+            }
+        }
+
+        return activity;
+    }
+
+    private async Task<(long LatestNoteId, IReadOnlyCollection<GitlabNote> Notes)?> ReadNotesAsync(
+        GitlabMergeRequest mergeRequest, long lastNoteId, DateTimeOffset? observedSince, bool firstPageOnly,
+        CancellationToken cancellationToken)
+    {
+        var notes = new Dictionary<long, GitlabNote>();
         var page = 1;
         long newestNoteId = 0;
         long[] firstPageNoteIds = [];
@@ -150,7 +203,7 @@ public sealed class GitlabDataPuller(
                 }
             }
 
-            if (response.Content.Any(note => note.Id == lastNoteId
+            if (firstPageOnly || response.Content.Any(note => note.Id == lastNoteId
                     || (observedSince is { } since && note.CreatedAt < since))
                 || !TryGetNextPage(response, out page))
             {
@@ -170,8 +223,7 @@ public sealed class GitlabDataPuller(
             }
         }
 
-        return new ReviewRequestNoteScan(mergeRequest.Id, currentUser, cursor, observedAt,
-            Math.Max(Math.Max(lastNoteId, newestNoteId), notes.Keys.DefaultIfEmpty().Max()), notes.Values);
+        return (Math.Max(Math.Max(lastNoteId, newestNoteId), notes.Keys.DefaultIfEmpty().Max()), notes.Values);
     }
 
 
@@ -265,6 +317,7 @@ public sealed class GitlabDataPuller(
                 WebUrl = mergeRequest.WebUrl,
                 State = mergeRequest.State,
                 Author = mergeRequest.Author,
+                CreatedAt = mergeRequest.CreatedAt,
                 Assignees = GetAssignees(mergeRequest),
                 Reviewers = mergeRequest.Reviewers ?? [],
                 ApprovedBy = approvedBy

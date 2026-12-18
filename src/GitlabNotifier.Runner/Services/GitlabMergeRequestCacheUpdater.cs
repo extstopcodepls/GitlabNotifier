@@ -34,6 +34,7 @@ public sealed class GitlabMergeRequestCacheUpdater(
 
     public async Task<GitlabMergeRequestCacheUpdateResult> UpdateAsync(
         GitlabMergeRequestsData mergeRequestsData,
+        bool ignoreOwnActions,
         CancellationToken cancellationToken = default)
     {
         logger.LogInformation("Starting merge request cache update.");
@@ -106,6 +107,10 @@ public sealed class GitlabMergeRequestCacheUpdater(
                 assignedMergeRequestIds.Contains(mergeRequest.Id),
                 reviewerMergeRequestIds.Contains(mergeRequest.Id),
                 reRequestedMergeRequestIds.Contains(mergeRequest.Id),
+                ignoreOwnActions,
+                mergeRequestsData.CurrentUser,
+                mergeRequestsData.ActivityByMergeRequest.GetValueOrDefault(mergeRequest.Id),
+                mergeRequestsData.ObservedAt,
                 syncedAt,
                 changeCollector,
                 cancellationToken);
@@ -401,13 +406,17 @@ public sealed class GitlabMergeRequestCacheUpdater(
         bool isAssignedToCurrentUser,
         bool isReviewerForCurrentUser,
         bool isReRequestedReview,
+        bool ignoreOwnActions,
+        GitlabUser? currentUser,
+        MergeRequestActivity? activity,
+        DateTimeOffset observedAt,
         DateTimeOffset syncedAt,
         CacheChangeCollector changeCollector,
         CancellationToken cancellationToken)
     {
         var entity = await dbContext.MergeRequests
-            .Include(mergeRequest => mergeRequest.Assignees)
-            .Include(mergeRequest => mergeRequest.Reviewers)
+            .Include(mergeRequest => mergeRequest.Assignees).ThenInclude(assignee => assignee.User)
+            .Include(mergeRequest => mergeRequest.Reviewers).ThenInclude(reviewer => reviewer.User)
             .Include(mergeRequest => mergeRequest.Approvals)
             .AsSplitQuery()
             .FirstOrDefaultAsync(mergeRequest => mergeRequest.Id == source.Id, cancellationToken);
@@ -417,13 +426,18 @@ public sealed class GitlabMergeRequestCacheUpdater(
             changeCollector.ReRequestedReviewMergeRequests.Add(ToChangeInfo(source));
         }
 
+        var hasExternalChange = isReRequestedReview || (ignoreOwnActions && currentUser is not null
+            && HasExternalChange(entity, source, currentUser, activity, isAssignedToCurrentUser, isReviewerForCurrentUser));
+
         if (entity is null)
         {
             entity = new MergeRequestEntity { Id = source.Id };
             dbContext.MergeRequests.Add(entity);
-            SetMergeRequestData(entity, source, isAssignedToCurrentUser, isReviewerForCurrentUser, syncedAt);
-            MarkUnseen(entity, syncedAt);
-            entity.HasUnseenReviewReRequest |= isReRequestedReview;
+            SetMergeRequestData(entity, source, isAssignedToCurrentUser, isReviewerForCurrentUser, observedAt);
+            if (!ignoreOwnActions || hasExternalChange)
+            {
+                MarkUnseen(entity, syncedAt, hasExternalChange, isReRequestedReview);
+            }
             SyncAssignees(entity, source.Assignees);
             SyncReviewers(entity, source.Reviewers);
             SyncApprovals(entity, source.ApprovedBy);
@@ -518,22 +532,121 @@ public sealed class GitlabMergeRequestCacheUpdater(
             source,
             isAssignedToCurrentUser,
             isReviewerForCurrentUser,
-            syncedAt);
+            observedAt);
 
         changed |= SyncAssignees(entity, source.Assignees);
         changed |= SyncReviewers(entity, source.Reviewers);
         changed |= SyncApprovals(entity, source.ApprovedBy);
 
-        if (changed || isReRequestedReview)
+        if ((changed || isReRequestedReview) && (!ignoreOwnActions || hasExternalChange))
         {
-            MarkUnseen(entity, syncedAt);
-            entity.HasUnseenReviewReRequest |= isReRequestedReview;
+            MarkUnseen(entity, syncedAt, hasExternalChange, isReRequestedReview);
         }
 
         return changed || isReRequestedReview
             ? MergeRequestUpdateResult.Updated
             : MergeRequestUpdateResult.Unchanged;
     }
+
+    private static bool HasExternalChange(
+        MergeRequestEntity? previous, MergeRequestInfo source, GitlabUser currentUser, MergeRequestActivity? activity,
+        bool isAssignedToCurrentUser, bool isReviewerForCurrentUser)
+    {
+        var notes = (activity?.Notes ?? [])
+            .Where(note => note.IsSystem)
+            .OrderByDescending(note => note.CreatedAt)
+            .ThenByDescending(note => note.Id)
+            .ToArray();
+
+        if (previous is null)
+        {
+            if (activity is null)
+            {
+                return false;
+            }
+
+            var mention = $"@{currentUser.Username}";
+            var assignment = isAssignedToCurrentUser && !string.IsNullOrWhiteSpace(currentUser.Username)
+                ? notes.FirstOrDefault(note => IsAssignmentNote(note) && ContainsMention(note.Body, mention))
+                : null;
+            var review = isReviewerForCurrentUser && !string.IsNullOrWhiteSpace(currentUser.Username)
+                ? notes.FirstOrDefault(note => IsReviewNote(note) && ContainsMention(note.Body, mention))
+                : null;
+            return (assignment is not null && IsOtherUser(assignment.Author, currentUser)
+                    && RequestsRole(assignment.Body, mention, "assigned to ", "unassigned "))
+                || (review is not null && IsOtherUser(review.Author, currentUser)
+                    && ReviewNotePhrases.Any(phrases => RequestsRole(review.Body, mention, phrases.Request, phrases.Removal)))
+                || (assignment is null && review is null && IsOtherUser(source.Author, currentUser)
+                    && (activity.Since is null || source.CreatedAt >= activity.Since));
+        }
+
+        var titleChanged = source.Title != previous.Title;
+        var approvals = previous.Approvals.ToDictionary(approval => approval.UserId, approval => approval.ApprovedAt);
+        var externalApproval = source.ApprovedBy.Any(approval => IsOtherUser(approval.User, currentUser)
+            && (!approvals.TryGetValue(approval.User.Id, out var approvedAt) || approvedAt != approval.ApprovedAt));
+        var approvedIds = source.ApprovedBy.Select(approval => approval.User.Id).ToHashSet();
+        var removedApprovalIds = approvals.Keys.Where(id => !approvedIds.Contains(id)).ToHashSet();
+
+        return externalApproval
+            || (titleChanged && IsOtherUser(notes.FirstOrDefault(IsTitleNote)?.Author, currentUser))
+            || HasExternalRoleChange(previous.Assignees.Select(link => (link.UserId, link.User.Username)),
+                source.Assignees, notes.Where(IsAssignmentNote), currentUser)
+            || HasExternalRoleChange(previous.Reviewers.Select(link => (link.UserId, link.User.Username)),
+                source.Reviewers, notes.Where(IsReviewNote), currentUser)
+            || notes.Any(note => IsOtherUser(note.Author, currentUser)
+                && ((note.Body.StartsWith("unapproved this merge request", StringComparison.OrdinalIgnoreCase)
+                        && removedApprovalIds.Contains(note.Author!.Id))
+                    || (removedApprovalIds.Contains(currentUser.Id) && IsReviewNote(note)
+                        && note.Body.EndsWith("removed approval", StringComparison.OrdinalIgnoreCase)
+                        && ContainsMention(note.Body, $"@{currentUser.Username}"))));
+    }
+
+    private static bool HasExternalRoleChange(
+        IEnumerable<(long Id, string Username)> previousUsers, IReadOnlyCollection<GitlabUser> currentUsers,
+        IEnumerable<GitlabNote> roleNotes, GitlabUser currentUser)
+    {
+        var previous = previousUsers.ToDictionary(user => user.Id, user => user.Username);
+        var current = currentUsers.Select(user => user.Id).ToHashSet();
+        var changedNames = previous.Where(user => !current.Contains(user.Key)).Select(user => user.Value)
+            .Concat(currentUsers.Where(user => !previous.ContainsKey(user.Id)).Select(user => user.Username))
+            .Where(username => !string.IsNullOrWhiteSpace(username));
+        var notes = roleNotes.ToArray();
+        return changedNames.Any(username => IsOtherUser(
+            notes.FirstOrDefault(note => ContainsMention(note.Body, $"@{username}")
+                || (current.Count == 0 && IsRemoveAllAssigneesNote(note)))?.Author, currentUser));
+    }
+
+    private static bool IsOtherUser(GitlabUser? user, GitlabUser currentUser) =>
+        user is { Id: > 0 } && user.Id != currentUser.Id;
+
+    private static bool RequestsRole(string body, string mention, string requestPrefix, string removalPrefix)
+    {
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+        if (!body.StartsWith(requestPrefix, comparison))
+        {
+            return false;
+        }
+
+        var requested = body.AsSpan(requestPrefix.Length);
+        var removalIndex = requested.IndexOf(" and " + removalPrefix, comparison);
+        return ContainsMention(removalIndex < 0 ? requested : requested[..removalIndex], mention);
+    }
+
+    private static bool IsTitleNote(GitlabNote note) =>
+        note.Body.StartsWith("changed title from ", StringComparison.OrdinalIgnoreCase)
+        || note.Body.StartsWith("<p>changed title from ", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsAssignmentNote(GitlabNote note) =>
+        note.Body.StartsWith("assigned to ", StringComparison.OrdinalIgnoreCase)
+        || note.Body.StartsWith("unassigned ", StringComparison.OrdinalIgnoreCase)
+        || IsRemoveAllAssigneesNote(note);
+
+    private static bool IsRemoveAllAssigneesNote(GitlabNote note) =>
+        note.Body is "removed assignee" or "removed all assignees";
+
+    private static bool IsReviewNote(GitlabNote note) =>
+        ReviewNotePhrases.Any(phrases => note.Body.StartsWith(phrases.Request, StringComparison.OrdinalIgnoreCase)
+            || note.Body.StartsWith(phrases.Removal, StringComparison.OrdinalIgnoreCase));
 
     private static bool SetMergeRequestData(
         MergeRequestEntity entity,
@@ -562,9 +675,12 @@ public sealed class GitlabMergeRequestCacheUpdater(
         return changed;
     }
 
-    private static void MarkUnseen(MergeRequestEntity entity, DateTimeOffset changedAt)
+    private static void MarkUnseen(
+        MergeRequestEntity entity, DateTimeOffset changedAt, bool hasExternalChange, bool isReRequestedReview)
     {
         entity.HasUnseenChanges = true;
+        entity.HasUnseenExternalChanges = hasExternalChange;
+        entity.HasUnseenReviewReRequest |= isReRequestedReview;
         entity.UnseenChangedAt = changedAt;
     }
 

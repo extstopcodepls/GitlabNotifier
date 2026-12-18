@@ -38,6 +38,7 @@ public sealed partial class SettingsWindow : Window
         UnlimitedDisplays.IsChecked = settings.NotificationDisplayLimit is null;
         ReminderInterval.Text = settings.NotificationReminderIntervalSeconds.ToString();
         PollInterval.Text = settings.PollIntervalSeconds.ToString();
+        IgnoreOwnActions.IsChecked = settings.IgnoreOwnActions;
         RefreshApiKeyPlaceholder();
         RefreshMonitoringStatus();
         SaveButton.IsEnabled = true;
@@ -105,7 +106,8 @@ public sealed partial class SettingsWindow : Window
             var previousSettings = SavedSettings;
             var instanceChanged = gitlabUrl != previousSettings.GitlabUrl;
             _savedSettings = await settingsStore.SaveAsync(
-                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval, previousSettings.HasApiKey, gitlabUrl),
+                new NotifierSettings(duration, unlimited ? null : displayLimit, reminder, pollInterval,
+                    previousSettings.HasApiKey, gitlabUrl, IgnoreOwnActions.IsChecked == true),
                 apiKey);
             GitlabUrl.Text = SavedSettings.GitlabUrl;
             ApiKey.Clear();

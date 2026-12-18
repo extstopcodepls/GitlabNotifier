@@ -50,7 +50,8 @@ public sealed class SettingsStore(GitlabNotifierDbContext dbContext, IConfigurat
             settings.NotificationReminderIntervalSeconds,
             settings.PollIntervalSeconds,
             settings.ProtectedApiKey != null && settings.ApiKeyGitlabUrl == settings.GitlabUrl,
-            settings.GitlabUrl))
+            settings.GitlabUrl,
+            settings.IgnoreOwnActions))
         .SingleAsync();
 
     public async Task<NotifierSettings> SaveAsync(NotifierSettings settings, string? newApiKey)
@@ -67,6 +68,7 @@ public sealed class SettingsStore(GitlabNotifierDbContext dbContext, IConfigurat
         row.NotificationDisplayLimit = settings.NotificationDisplayLimit;
         row.NotificationReminderIntervalSeconds = settings.NotificationReminderIntervalSeconds;
         row.PollIntervalSeconds = settings.PollIntervalSeconds;
+        row.IgnoreOwnActions = settings.IgnoreOwnActions;
         await dbContext.SaveChangesAsync();
         return settings with { HasApiKey = row.ProtectedApiKey is not null && row.ApiKeyGitlabUrl == row.GitlabUrl };
     }

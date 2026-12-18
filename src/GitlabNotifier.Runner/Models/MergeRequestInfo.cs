@@ -16,6 +16,8 @@ public sealed class MergeRequestInfo
 
     public GitlabUser? Author { get; init; }
 
+    public DateTimeOffset CreatedAt { get; init; }
+
     public IReadOnlyCollection<GitlabUser> Assignees { get; init; } = [];
 
     public IReadOnlyCollection<GitlabUser> Reviewers { get; init; } = [];

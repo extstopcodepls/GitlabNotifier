@@ -25,6 +25,9 @@ public sealed class GitlabMergeRequest
     [JsonPropertyName("author")]
     public GitlabUser? Author { get; init; }
 
+    [JsonPropertyName("created_at")]
+    public DateTimeOffset CreatedAt { get; init; }
+
     [JsonPropertyName("assignee")]
     public GitlabUser? Assignee { get; init; }
 

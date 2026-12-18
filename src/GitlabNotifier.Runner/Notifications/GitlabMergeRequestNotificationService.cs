@@ -76,7 +76,8 @@ public sealed class GitlabMergeRequestNotificationService(
         var dbContext = scope.ServiceProvider.GetRequiredService<GitlabNotifierDbContext>();
         var pending = await dbContext.MergeRequests
             .AsNoTracking()
-            .Where(mergeRequest => mergeRequest.HasUnseenChanges)
+            .Where(mergeRequest => mergeRequest.HasUnseenChanges
+                && (!settings.IgnoreOwnActions || mergeRequest.HasUnseenExternalChanges))
             .ToListAsync(cancellationToken);
 
         var now = DateTimeOffset.UtcNow;

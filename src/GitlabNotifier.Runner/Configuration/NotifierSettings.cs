@@ -6,7 +6,8 @@ public sealed record NotifierSettings(
     int NotificationReminderIntervalSeconds,
     int PollIntervalSeconds,
     bool HasApiKey,
-    string GitlabUrl)
+    string GitlabUrl,
+    bool IgnoreOwnActions = false)
 {
     public bool CanMonitor => HasApiKey && TryNormalizeGitlabUrl(GitlabUrl, out _);
 

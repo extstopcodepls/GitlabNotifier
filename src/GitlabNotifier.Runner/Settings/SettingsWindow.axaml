@@ -31,6 +31,8 @@
             <TextBox Grid.Row="5" Grid.Column="1" x:Name="ApiKey" Margin="0,3" PasswordChar="*" />
         </Grid>
 
+        <CheckBox x:Name="IgnoreOwnActions" Content="Ignoruj moje akcje w merge requestach" />
+
         <TextBlock x:Name="MonitoringStatus" TextWrapping="Wrap" />
         <TextBlock x:Name="SaveStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
         <Grid ColumnDefinitions="*,Auto,Auto">

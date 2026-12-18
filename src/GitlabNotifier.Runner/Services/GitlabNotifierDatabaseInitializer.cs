@@ -15,6 +15,8 @@ public sealed class GitlabNotifierDatabaseInitializer(
         await dbContext.Database.EnsureCreatedAsync(cancellationToken);
         await AddColumnIfMissingAsync("MergeRequests", "HasUnseenChanges",
             """ALTER TABLE "MergeRequests" ADD COLUMN "HasUnseenChanges" INTEGER NOT NULL DEFAULT 0;""", cancellationToken);
+        await AddColumnIfMissingAsync("MergeRequests", "HasUnseenExternalChanges",
+            """ALTER TABLE "MergeRequests" ADD COLUMN "HasUnseenExternalChanges" INTEGER NOT NULL DEFAULT 0;""", cancellationToken);
         await AddColumnIfMissingAsync("MergeRequests", "UnseenChangedAt",
             """ALTER TABLE "MergeRequests" ADD COLUMN "UnseenChangedAt" TEXT NULL;""", cancellationToken);
         await AddColumnIfMissingAsync("MergeRequests", "HasUnseenReviewReRequest",
@@ -49,6 +51,7 @@ public sealed class GitlabNotifierDatabaseInitializer(
                 "NotificationDisplayLimit" INTEGER NULL,
                 "NotificationReminderIntervalSeconds" INTEGER NOT NULL,
                 "PollIntervalSeconds" INTEGER NOT NULL,
+                "IgnoreOwnActions" INTEGER NOT NULL DEFAULT 0,
                 "GitlabUrl" TEXT NOT NULL DEFAULT '',
                 "ApiKeyGitlabUrl" TEXT NULL,
                 "ProtectedApiKey" BLOB NULL
@@ -59,6 +62,8 @@ public sealed class GitlabNotifierDatabaseInitializer(
             """ALTER TABLE "NotifierSettings" ADD COLUMN "GitlabUrl" TEXT NOT NULL DEFAULT '';""", cancellationToken);
         await AddColumnIfMissingAsync("NotifierSettings", "ApiKeyGitlabUrl",
             """ALTER TABLE "NotifierSettings" ADD COLUMN "ApiKeyGitlabUrl" TEXT NULL;""", cancellationToken);
+        await AddColumnIfMissingAsync("NotifierSettings", "IgnoreOwnActions",
+            """ALTER TABLE "NotifierSettings" ADD COLUMN "IgnoreOwnActions" INTEGER NOT NULL DEFAULT 0;""", cancellationToken);
         await settingsStore.EnsureDefaultsAsync(cancellationToken);
     }
 

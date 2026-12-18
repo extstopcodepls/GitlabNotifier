@@ -111,13 +111,15 @@ public sealed class GitlabPullerWorker(
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            await PullAndUpdateCacheAsync(settings.GitlabUrl, changes, cancellationToken);
+            await PullAndUpdateCacheAsync(settings, changes, cancellationToken);
             await Task.Delay(TimeSpan.FromSeconds(settings.PollIntervalSeconds), cancellationToken);
         }
     }
 
-    private async Task PullAndUpdateCacheAsync(string gitlabUrl, ChannelWriter<bool> changes, CancellationToken cancellationToken)
+    private async Task PullAndUpdateCacheAsync(
+        NotifierSettings settings, ChannelWriter<bool> changes, CancellationToken cancellationToken)
     {
+        var gitlabUrl = settings.GitlabUrl;
         var startedAt = DateTimeOffset.UtcNow;
 
         try
@@ -136,14 +138,15 @@ public sealed class GitlabPullerWorker(
             var cacheUpdater = scope.ServiceProvider.GetRequiredService<GitlabMergeRequestCacheUpdater>();
 
             logger.LogInformation("Pulling merge request data from GitLab.");
-            var mergeRequests = await gitlabDataPuller.GetMergeRequestsForCurrentUserAsync(cancellationToken);
+            var mergeRequests = await gitlabDataPuller.GetMergeRequestsForCurrentUserAsync(
+                settings.IgnoreOwnActions, cancellationToken);
 
             logger.LogInformation(
                 "Pulled merge request data. Assigned scope: {AssignedCount}; reviewer scope: {ReviewerCount}. Updating cache.",
                 mergeRequests.AssignedToUser.Count,
                 mergeRequests.ReviewerForUser.Count);
 
-            var updateResult = await cacheUpdater.UpdateAsync(mergeRequests, cancellationToken);
+            var updateResult = await cacheUpdater.UpdateAsync(mergeRequests, settings.IgnoreOwnActions, cancellationToken);
 
             if (updateResult.HasChanges)
             {

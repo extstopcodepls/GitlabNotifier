@@ -23,6 +23,7 @@ public sealed class MergeRequestEntity
     public DateTimeOffset LastSeenAt { get; set; }
 
     public bool HasUnseenChanges { get; set; }
+    public bool HasUnseenExternalChanges { get; set; }
 
     public bool HasUnseenReviewReRequest { get; set; }
 
